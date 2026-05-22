@@ -7,6 +7,7 @@ from codex_shim.settings import FactorySettings
 
 
 def test_duplicate_models_get_unique_display_slugs(tmp_path):
+    # 同じ upstream model id が複数ある場合に，表示名ベースの slug で衝突を避けることを確認する．
     settings = tmp_path / "settings.json"
     settings.write_text(
         json.dumps(
@@ -23,6 +24,7 @@ def test_duplicate_models_get_unique_display_slugs(tmp_path):
 
 
 def test_catalog_preserves_context_and_visibility():
+    # catalog 生成時に，context window と model picker 表示属性が保持されることを確認する．
     model = FactorySettingsFixture.one()
     entry = catalog_entry(model)
     assert entry["slug"] == "claude-opus"
@@ -54,4 +56,3 @@ class FactorySettingsFixture:
             )
         )
         return FactorySettings(path).load()[0]
-

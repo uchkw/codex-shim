@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import plistlib
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = PROJECT_ROOT / ".codex-shim"
 CATALOG_PATH = RUNTIME_DIR / "custom_model_catalog.json"
 CONFIG_PATH = RUNTIME_DIR / "config.toml"
+ACTIVE_MODEL_PATH = RUNTIME_DIR / "active_model"
 PID_PATH = RUNTIME_DIR / "shim.pid"
 LOG_PATH = RUNTIME_DIR / "shim.log"
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
@@ -42,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("patch-app", help="Patch Codex Desktop model dropdown to allow custom catalog models.")
     sub.add_parser("restore-app", help="Restore Codex Desktop app.asar from the pre-patch backup.")
 
-    model_parser = sub.add_parser("model", help="List or set the active shim model in Codex config.")
+    model_parser = sub.add_parser("model", help="List or set the active shim model in runtime config.")
     model_sub = model_parser.add_subparsers(dest="model_command", required=True)
     model_sub.add_parser("list")
     use_parser = model_sub.add_parser("use")
@@ -51,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     codex_parser = sub.add_parser("codex", help="Run Codex CLI with opt-in shim config overrides.")
     codex_parser.add_argument("args", nargs=argparse.REMAINDER)
 
-    app_parser = sub.add_parser("app", help="Launch Codex Desktop with opt-in shim config overrides.")
+    app_parser = sub.add_parser("app", help="Launch Codex Desktop with shim-managed config.")
     app_parser.add_argument("-m", "--model", dest="model_slug")
     app_parser.add_argument("path", nargs="?", default=".")
 
@@ -63,16 +66,15 @@ def main(argv: list[str] | None = None) -> int:
         return list_models(args.settings)
     if args.command in {"start", "enable"}:
         generate(args.settings, args.port)
-        code = start(args.settings, args.port)
-        if code == 0 and args.command == "enable":
-            install_codex_config(args.settings, args.port)
-        return code
+        if args.command == "enable":
+            print("enable is now an alias for start; ~/.codex/config.toml is not modified.")
+        return start(args.settings, args.port)
     if args.command in {"stop", "disable"}:
         if args.command == "disable":
             restore_codex_config()
-        return stop()
+        return stop(args.port)
     if args.command == "restart":
-        stop()
+        stop(args.port)
         generate(args.settings, args.port)
         return start(args.settings, args.port)
     if args.command == "status":
@@ -85,33 +87,44 @@ def main(argv: list[str] | None = None) -> int:
         if args.model_command == "list":
             return list_models(args.settings)
         if args.model_command == "use":
-            generate(args.settings, args.port)
-            ensure_started(args.settings, args.port)
-            install_codex_config(args.settings, args.port, args.model_slug)
-            print(f"Active Codex shim model: {args.model_slug}")
+            active_slug = set_active_model(args.settings, args.port, args.model_slug)
+            print(f"Active Codex shim model: {active_slug}")
             return 0
     if args.command == "codex":
-        generate(args.settings, args.port)
+        active_slug = generate(args.settings, args.port)
         ensure_started(args.settings, args.port)
-        exec_codex(args.settings, args.port, args.args)
+        exec_codex(args.settings, args.port, args.args, active_slug)
         return 0
     if args.command == "app":
-        generate(args.settings, args.port)
+        active_slug = generate(args.settings, args.port, args.model_slug)
         ensure_started(args.settings, args.port)
-        install_codex_config(args.settings, args.port, args.model_slug)
-        exec_codex_app(args.settings, args.port, args.path)
+        install_codex_config(args.settings, args.port, active_slug)
+        exec_codex_app(args.path)
         return 0
     return 2
 
 
-def generate(settings_path: Path, port: int) -> None:
+def generate(settings_path: Path, port: int, model_slug: str | None = None) -> str:
     models = FactorySettings(settings_path).load()
+    active_slug = _selected_model_slug(models, model_slug)
     write_catalog(models, CATALOG_PATH)
-    write_config(models, CONFIG_PATH, CATALOG_PATH, port)
+    write_config(models, CONFIG_PATH, CATALOG_PATH, port, active_slug)
     print(f"Generated {len(models)} model entries:")
     print(f"  catalog: {CATALOG_PATH}")
     print(f"  config:  {CONFIG_PATH}")
+    print(f"  active:  {active_slug}")
     print("No files under ~/.codex were modified.")
+    return active_slug
+
+
+def set_active_model(settings_path: Path, port: int, model_slug: str) -> str:
+    models = FactorySettings(settings_path).load()
+    active_slug = _resolve_model_slug(models, model_slug)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    ACTIVE_MODEL_PATH.write_text(active_slug + "\n")
+    write_catalog(models, CATALOG_PATH)
+    write_config(models, CONFIG_PATH, CATALOG_PATH, port, active_slug)
+    return active_slug
 
 
 def install_codex_config(settings_path: Path, port: int, model_slug: str | None = None) -> None:
@@ -133,7 +146,9 @@ def install_codex_config(settings_path: Path, port: int, model_slug: str | None 
 
 def list_models(settings_path: Path) -> int:
     models = FactorySettings(settings_path).load()
-    width = max([len(m.slug) for m in models] + [4])
+    passthrough_slug = "gpt-5.5"
+    width = max([len(m.slug) for m in models] + [len(passthrough_slug), 4])
+    print(f"{passthrough_slug:<{width}}  GPT-5.5  ->  gpt-5.5 (chatgpt)")
     for model in models:
         print(f"{model.slug:<{width}}  {model.display_name}  ->  {model.model} ({model.provider})")
     return 0
@@ -142,6 +157,9 @@ def list_models(settings_path: Path) -> int:
 def start(settings_path: Path, port: int) -> int:
     if _pid_running(_read_pid()):
         print(f"Shim already running with pid {_read_pid()}.")
+        return 0
+    if _healthy(port):
+        print(f"Shim is already responding on http://{DEFAULT_HOST}:{port}.")
         return 0
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     log = LOG_PATH.open("ab")
@@ -173,20 +191,32 @@ def start(settings_path: Path, port: int) -> int:
     return 1
 
 
-def stop() -> int:
+def stop(port: int) -> int:
     pid = _read_pid()
-    if not _pid_running(pid):
-        print("Shim is not running.")
+    pids = []
+    if _pid_running(pid):
+        pids.append(pid)
+    else:
         PID_PATH.unlink(missing_ok=True)
+
+    if _healthy(port):
+        for listener_pid in _listener_pids(port):
+            if listener_pid not in pids:
+                pids.append(listener_pid)
+
+    if not pids:
+        print("Shim is not running.")
         return 0
-    os.kill(pid, signal.SIGTERM)
+
+    for running_pid in pids:
+        os.kill(running_pid, signal.SIGTERM)
     for _ in range(50):
-        if not _pid_running(pid):
+        if all(not _pid_running(running_pid) for running_pid in pids):
             PID_PATH.unlink(missing_ok=True)
             print("Shim stopped.")
             return 0
         time.sleep(0.1)
-    print(f"Shim pid {pid} did not exit after SIGTERM.", file=sys.stderr)
+    print(f"Shim pid(s) {', '.join(str(running_pid) for running_pid in pids)} did not exit after SIGTERM.", file=sys.stderr)
     return 1
 
 
@@ -209,6 +239,9 @@ def status(port: int) -> int:
     if _pid_running(pid) and _healthy(port):
         print(f"Shim is running on http://{DEFAULT_HOST}:{port} with pid {pid}.")
         return 0
+    if _healthy(port):
+        print(f"Shim is running on http://{DEFAULT_HOST}:{port} with an unknown pid.")
+        return 0
     if _pid_running(pid):
         print(f"Shim process {pid} exists but health check failed.")
         return 1
@@ -223,8 +256,8 @@ def ensure_started(settings_path: Path, port: int) -> None:
             raise SystemExit(code)
 
 
-def exec_codex(settings_path: Path, port: int, codex_args: list[str]) -> None:
-    overrides = _override_args(settings_path, port)
+def exec_codex(settings_path: Path, port: int, codex_args: list[str], model_slug: str | None = None) -> None:
+    overrides = _override_args(settings_path, port, model_slug)
     codex_args = list(codex_args or [])
     if codex_args[:1] == ["--"]:
         codex_args = codex_args[1:]
@@ -232,7 +265,7 @@ def exec_codex(settings_path: Path, port: int, codex_args: list[str]) -> None:
     os.execvp("codex", args)
 
 
-def exec_codex_app(settings_path: Path, port: int, path: str) -> None:
+def exec_codex_app(path: str) -> None:
     _quit_codex_app()
     args = ["codex", "app", path]
     subprocess.Popen(args)
@@ -278,7 +311,7 @@ def patch_codex_app() -> int:
         shutil.rmtree(workdir)
     workdir.mkdir(parents=True)
 
-    subprocess.run(["npx", "--yes", "asar", "extract", str(app_asar), str(workdir)], check=True)
+    subprocess.run(["npx", "--yes", "@electron/asar", "extract", str(app_asar), str(workdir)], check=True)
     bundle_file = _find_model_queries_bundle(workdir, needle, replacement)
     if bundle_file is None:
         print("Could not find the expected model picker filter in Codex Desktop.", file=sys.stderr)
@@ -289,7 +322,7 @@ def patch_codex_app() -> int:
         print("Codex Desktop model picker patch is already applied.")
     elif needle in text:
         bundle_file.write_text(text.replace(needle, replacement))
-        subprocess.run(["npx", "--yes", "asar", "pack", str(workdir), str(app_asar)], check=True)
+        subprocess.run(["npx", "--yes", "@electron/asar", "pack", str(workdir), str(app_asar)], check=True)
         changed = True
         print("Patched Codex Desktop model picker allowlist filter.")
     else:
@@ -346,11 +379,30 @@ def _resign_codex_app() -> None:
     # Electron validates app.asar through the bundle signature metadata at
     # startup. Re-sign after patching so the modified archive does not trip the
     # asar integrity check.
+    app_asar = Path("/Applications/Codex.app/Contents/Resources/app.asar")
+    info_plist = Path("/Applications/Codex.app/Contents/Info.plist")
+    header_hash = _asar_header_hash(app_asar)
+    with info_plist.open("rb") as f:
+        plist = plistlib.load(f)
+    integrity = plist.setdefault("ElectronAsarIntegrity", {})
+    resource = integrity.setdefault("Resources/app.asar", {})
+    resource["algorithm"] = "SHA256"
+    resource["hash"] = header_hash
+    with info_plist.open("wb") as f:
+        plistlib.dump(plist, f)
+    print(f"Updated Electron asar integrity hash: {header_hash}")
     subprocess.run(
         ["codesign", "--force", "--deep", "--sign", "-", "/Applications/Codex.app"],
         check=True,
     )
     print("Re-signed Codex.app after patch.")
+
+
+def _asar_header_hash(path: Path) -> str:
+    with path.open("rb") as f:
+        _data_size, _header_size, _unknown, json_size = struct.unpack("<4I", f.read(16))
+        header_json = f.read(json_size)
+    return hashlib.sha256(header_json).hexdigest()
 
 
 def _foreground_codex_app() -> None:
@@ -442,9 +494,9 @@ def _remove_section(text: str, section: str) -> str:
     return "\n".join(output) + ("\n" if text.endswith("\n") else "")
 
 
-def _override_args(settings_path: Path, port: int) -> list[str]:
+def _override_args(settings_path: Path, port: int, model_slug: str | None = None) -> list[str]:
     models = FactorySettings(settings_path).load()
-    default_slug = default_model_slug(models)
+    default_slug = _selected_model_slug(models, model_slug)
     pairs = codex_config_overrides(CATALOG_PATH, default_slug, port)
     args: list[str] = []
     for pair in pairs:
@@ -452,9 +504,24 @@ def _override_args(settings_path: Path, port: int) -> list[str]:
     return args
 
 
+def _selected_model_slug(models, requested: str | None = None) -> str:
+    if requested is not None:
+        return _resolve_model_slug(models, requested)
+    if ACTIVE_MODEL_PATH.exists():
+        active = ACTIVE_MODEL_PATH.read_text().strip()
+        if active:
+            try:
+                return _resolve_model_slug(models, active)
+            except SystemExit:
+                pass
+    return default_model_slug(models)
+
+
 def _resolve_model_slug(models, requested: str | None) -> str:
     if requested is None:
-        return _current_managed_model() or default_model_slug(models)
+        return default_model_slug(models)
+    if requested in {"gpt-5.5", "openai-gpt-5-5"}:
+        return "gpt-5.5"
     by_slug = {model.slug: model.slug for model in models}
     by_model = {}
     for model in models:
@@ -470,23 +537,32 @@ def _resolve_model_slug(models, requested: str | None) -> str:
         raise SystemExit(f"Ambiguous model {requested!r}. Matches: {', '.join(matches)}")
     raise SystemExit(f"Unknown shim model {requested!r}. Run: codex-shim model list")
 
-
-def _current_managed_model() -> str | None:
-    if not CODEX_CONFIG_PATH.exists():
-        return None
-    for line in CODEX_CONFIG_PATH.read_text().splitlines():
-        stripped = line.strip()
-        if stripped.startswith("model = "):
-            return stripped.split("=", 1)[1].strip().strip('"')
-    return None
-
-
 def _healthy(port: int) -> bool:
     try:
         with urlopen(f"http://{DEFAULT_HOST}:{port}/health", timeout=0.5) as response:
             return response.status == 200
     except Exception:
         return False
+
+
+def _listener_pids(port: int) -> list[int]:
+    try:
+        result = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError:
+        return []
+    pids: list[int] = []
+    for line in result.stdout.splitlines():
+        try:
+            pids.append(int(line.strip()))
+        except ValueError:
+            pass
+    return pids
 
 
 def _read_pid() -> int | None:

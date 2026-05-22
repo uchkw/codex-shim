@@ -20,6 +20,9 @@ from .translate import (
 )
 
 
+CHATGPT_MODEL_SLUG = "gpt-5.5"
+
+
 class ShimServer:
     def __init__(self, settings_path: Path = DEFAULT_FACTORY_SETTINGS):
         self.settings = FactorySettings(settings_path)
@@ -35,11 +38,15 @@ class ShimServer:
 
     async def health(self, _request: web.Request) -> web.Response:
         models = self.settings.load()
-        return web.json_response({"ok": True, "models": len(models)})
+        return web.json_response({"ok": True, "models": len(models) + 1})
 
     async def models(self, _request: web.Request) -> web.Response:
         now = int(time.time())
-        data = [{"id": model.slug, "object": "model", "created": now, "owned_by": "factory"} for model in self.settings.load()]
+        data = [{"id": CHATGPT_MODEL_SLUG, "object": "model", "created": now, "owned_by": "chatgpt"}]
+        data.extend(
+            {"id": model.slug, "object": "model", "created": now, "owned_by": "factory"}
+            for model in self.settings.load()
+        )
         return web.json_response({"object": "list", "data": data})
 
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
@@ -58,7 +65,7 @@ class ShimServer:
         body = await request.json()
         _log_incoming_request("/v1/responses", body)
         model = str(body.get("model") or "")
-        if model == "gpt-5.5" or model.startswith("openai-gpt-5-5"):
+        if model == CHATGPT_MODEL_SLUG or model.startswith("openai-gpt-5-5"):
             return await self._chatgpt_passthrough(request, body)
         route = self._route(body)
         if route.is_openai_chat:

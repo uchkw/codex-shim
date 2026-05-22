@@ -51,16 +51,17 @@ codex-shim list              # show generated slugs and upstream routes
 codex-shim status            # health probe
 ```
 
-### 2. Point Codex Desktop at it (no global config changes)
+### 2. Point Codex Desktop at it
 
 ```bash
 codex-shim app .             # launch Codex with the shim wired in
 ```
 
-That command applies opt-in `-c` overrides only for this launch. Your
-`~/.codex/config.toml` is left untouched. After this Codex Desktop sees every
-entry from `~/.factory/settings.json` plus an optional `OpenAI GPT-5.5
-(ChatGPT)` slug as picker entries.
+Codex Desktop starts its own bundled app-server, so one-shot `-c` overrides do
+not reliably reach Desktop sessions. `codex-shim app` writes a managed
+codex-shim block into `~/.codex/config.toml`, then launches Codex Desktop.
+After this Codex Desktop sees every entry from `~/.factory/settings.json` plus
+an optional `GPT-5.5` ChatGPT passthrough slug as picker entries.
 
 If your Codex Desktop's model picker only shows "default" and refuses to render
 the catalog entries, you also need the **picker patch** below.
@@ -69,9 +70,35 @@ the catalog entries, you also need the **picker patch** below.
 
 ```bash
 codex-model list
-codex-model openai-gpt-5-5    # or any other slug from `list`
+codex-model gpt-5.5           # or any other slug from `list`
 codex-app                     # relaunch Codex with new default
 ```
+
+`codex-model` only updates `.codex-shim/active_model` and the generated runtime
+config. Run `codex-app` or `codex-shim app` afterward to install that selection
+for Desktop.
+
+### 4. Switch back to the original Codex Desktop app
+
+`codex-shim app` changes the global Codex Desktop config by installing a managed
+block in `~/.codex/config.toml`. To use the original Codex Desktop app again,
+remove that managed block before launching the app:
+
+```bash
+codex-shim disable
+codex app .
+```
+
+Switch back to the local shim app with:
+
+```bash
+codex-shim app .
+```
+
+Because Codex Desktop keeps an internal app-server process alive, quit and
+relaunch Codex Desktop when switching between the shim-backed app and the
+original app. The two modes should be treated as alternate launch states, not
+as two independent Desktop configurations running at the same time.
 
 ---
 
@@ -146,7 +173,9 @@ APP=/Applications/Codex.app
 sudo cp -R "$APP" "$APP.unpatched-$(date +%Y%m%d-%H%M%S)"
 
 # 1. Extract the ASAR
-cd /tmp && rm -rf codex-asar-patch && mkdir codex-asar-patch && cd codex-asar-patch
+cd /tmp
+trash codex-asar-patch 2>/dev/null || true
+mkdir codex-asar-patch && cd codex-asar-patch
 npx --yes @electron/asar extract "$APP/Contents/Resources/app.asar" extracted
 
 # 2. Patch the picker filter (this match is single-occurrence, unique to that file)
@@ -188,22 +217,21 @@ sudo codesign --force --deep --sign - "$APP"
 open "$APP"
 ```
 
-To roll back: `sudo rm -rf "$APP" && sudo mv "$APP.unpatched-…" "$APP"`.
+To roll back: `sudo trash "$APP" && sudo mv "$APP.unpatched-…" "$APP"`.
 
 ---
 
 ## ChatGPT GPT‑5.5 passthrough (optional)
 
 If you have a ChatGPT plan with Codex access (`~/.codex/auth.json` exists with
-`auth_mode: chatgpt`), the shim exposes one synthetic slug
-`openai-gpt-5-5` (display name `OpenAI GPT-5.5 (ChatGPT)`) that proxies
+`auth_mode: chatgpt`), the shim exposes one synthetic slug `gpt-5.5` that proxies
 straight to `https://chatgpt.com/backend-api/codex/responses` with your access
 token. It bypasses Factory entirely and uses your ChatGPT subscription quota.
 
 It's already in `.codex-shim/custom_model_catalog.json` after `codex-shim
 generate`. Just select it in the picker.
 
-If you don't want it, delete the entry with slug `openai-gpt-5-5` from the
+If you don't want it, delete the entry with slug `gpt-5.5` from the
 generated catalog, or run with `CODEX_SHIM_DISABLE_CHATGPT=1` (TODO).
 
 ---
@@ -213,7 +241,7 @@ generated catalog, or run with `CODEX_SHIM_DISABLE_CHATGPT=1` (TODO).
 ```
 Codex Desktop ── /v1/responses ──▶ codex-shim (127.0.0.1:8765)
                                      │
-                                     ├── slug "openai-gpt-5-5"
+                                     ├── slug "gpt-5.5"
                                      │       └─▶ chatgpt.com/backend-api/codex/responses
                                      │           (Authorization: Bearer <auth.json access_token>)
                                      │
@@ -253,12 +281,14 @@ to call `list_mcp_resources` to discover what's available.
 ```
 codex-shim generate         regenerate catalog/config without starting daemon
 codex-shim start            start local shim daemon
+codex-shim enable           alias for start; does not edit ~/.codex/config.toml
 codex-shim status           health check + model count
 codex-shim stop             stop daemon
+codex-shim disable          stop daemon and remove legacy managed config, if any
 codex-shim restart          restart daemon
 codex-shim list             list generated slugs and Factory routes
 codex-shim model list       list slugs currently usable in the picker
-codex-shim model use <slug> set the Desktop default model
+codex-shim model use <slug> set the shim runtime default model
 codex-shim codex -- <args>  exec `codex` CLI through the shim
 codex-shim app [path]       launch Codex Desktop through the shim
 
@@ -281,8 +311,10 @@ bin/codex-model         shortcut wrapping `codex-shim model …`
 tests/                  pytest suite
 ```
 
-The shim never edits `~/.codex/config.toml`. All Codex overrides are passed
-inline as `-c key=value` arguments per launch.
+`codex-shim codex` passes overrides inline as `-c key=value` and does not edit
+`~/.codex/config.toml`. `codex-shim app` must write a managed block there
+because Codex Desktop starts its own app-server. Use `codex-shim disable` to
+restore the backed-up config or remove the managed block.
 
 ---
 

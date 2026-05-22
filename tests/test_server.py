@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from codex_shim.server import ShimServer
 
 
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
 async def test_responses_routes_to_openai_chat(tmp_path):
+    # Responses API 形式の入力が OpenAI chat completions 形式へ変換され，認証 header と model が upstream に渡ることを確認する．
     captured = {}
 
     async def chat(request):
@@ -57,7 +65,9 @@ async def test_responses_routes_to_openai_chat(tmp_path):
     await upstream_client.close()
 
 
+@pytest.mark.anyio
 async def test_chat_routes_to_anthropic(tmp_path):
+    # Chat Completions 形式の入力が Anthropic Messages 形式へ変換され，応答が chat completion 形状へ戻ることを確認する．
     captured = {}
 
     async def messages(request):
@@ -98,4 +108,3 @@ async def test_chat_routes_to_anthropic(tmp_path):
 
     await shim_client.close()
     await upstream_client.close()
-
